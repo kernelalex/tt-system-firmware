@@ -124,6 +124,9 @@ enum tt_smc_msg {
 	/** @brief @ref get_voltage_curve_from_freq_rqst "Voltage Curve from Frequency Request"*/
 	TT_SMC_MSG_GET_VOLTAGE_CURVE_FROM_FREQ = 0xA6,
 
+	/** @brief @ref fan_control_v1_rqst "Lease-based fan control request" */
+	TT_SMC_MSG_FAN_CONTROL_V1 = 0xAB,
+
 	/** @brief @ref force_fan_speed_rqst "Force Fan Speed Request"*/
 	TT_SMC_MSG_FORCE_FAN_SPEED = 0xAC,
 

@@ -393,12 +393,24 @@
  */
 #define TAG_NOP_ON_DURATION 77
 
+/** @brief Supported host fan-control capabilities and protocol limits. */
+#define TAG_FAN_CONTROL_CAPABILITIES 78
+
+/** @brief Requested, effective, and applied fan-control state. */
+#define TAG_FAN_CONTROL_STATUS 79
+
+/** @brief Remaining safe-override lease in milliseconds, or zero in automatic mode. */
+#define TAG_FAN_CONTROL_LEASE_REMAINING 80
+
+/** @brief Sticky fan-control fault counters and flags. */
+#define TAG_FAN_CONTROL_FAULTS 81
+
 /** @} */ /* end of telemetry_tag group */
 
 /* Not a real tag, signifies the last tag in the list.
  * MUST be incremented if new tags are defined.
  */
-#define TAG_COUNT 78
+#define TAG_COUNT 82
 
 /* Telemetry tags are at offset `tag` in the telemetry buffer */
 #define TELEM_OFFSET(tag) (tag)

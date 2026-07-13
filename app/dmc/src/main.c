@@ -22,6 +22,7 @@
 #include <zephyr/init.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/storage/flash_map.h>
+#include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/reboot.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/dfu/mcuboot.h>
@@ -32,6 +33,8 @@
 #include <tenstorrent/jtag_bootrom.h>
 #include <tenstorrent/log_backend_ringbuf.h>
 #include <tenstorrent/tt_smbus_regs.h>
+
+#include "fan_control.h"
 
 #define RESET_UNIT_ARC_PC_CORE_0 0x80030C00
 
@@ -62,37 +65,105 @@ static dmStaticInfo static_info = {.version = 1, .bl_version = 0, .app_version =
 
 static uint16_t max_power;
 
+static int fan_pwm_set_cycles(void *context, uint32_t period, uint32_t pulse)
+{
+	const struct device *pwm_dev = context;
+
+	return pwm_set_cycles(pwm_dev, 0, period, pulse, 0);
+}
+
+static struct dmc_fan_actuator fan_actuator;
+static struct dmc_safe_fan_candidate safe_fan_candidates[BH_CHIP_COUNT];
+static uint8_t automatic_fan_candidates[BH_CHIP_COUNT];
+static bool fan_status_supported[BH_CHIP_COUNT];
+
+static size_t fan_candidate_index(const struct bh_chip *chip)
+{
+	return chip - BH_CHIPS;
+}
+
 /* FIXME: notify_smcs should be automatic, we should notify if the SMCs are ready, otherwise
  * record a notification to be sent once they are. Also it's properly per-SMC state.
  */
-void update_fan_speed(bool notify_smcs)
+static int update_fan_speed(bool notify_smcs)
 {
 	if (DT_NODE_HAS_STATUS(DT_ALIAS(fan0), okay)) {
-		uint8_t fan_speed = 0;
-		uint8_t forced_fan_speed = 0;
+		struct dmc_fan_target_candidate candidates[BH_CHIP_COUNT];
+		uint8_t fan_speed;
+		int ret;
 
 		ARRAY_FOR_EACH_PTR(BH_CHIPS, chip) {
-			fan_speed = MAX(fan_speed, chip->data.fan_speed);
-			forced_fan_speed =
-				MAX(forced_fan_speed,
-				    chip->data.fan_speed_forced ? chip->data.fan_speed : 0);
+			size_t index = fan_candidate_index(chip);
+			const struct dmc_safe_fan_candidate *safe_candidate =
+				&safe_fan_candidates[index];
+
+			candidates[index] = (struct dmc_fan_target_candidate){
+				.automatic_percent = automatic_fan_candidates[index],
+				.safe_percent = safe_candidate->manual ? safe_candidate->speed : 0,
+				.legacy_forced_percent = chip->data.fan_speed,
+				.legacy_forced = chip->data.fan_speed_forced,
+			};
 		}
 
-		if (forced_fan_speed != 0) {
-			fan_speed = forced_fan_speed;
+		fan_speed = dmc_fan_select_target(candidates, ARRAY_SIZE(candidates));
+
+		ret = dmc_fan_actuator_apply(&fan_actuator, fan_speed);
+		if (ret != 0) {
+			LOG_ERR("Failed to apply fan speed %u%%: %d (applied: %s%u%%)", fan_speed,
+				ret, fan_actuator.applied_valid ? "" : "unknown/",
+				fan_actuator.applied_valid ? fan_actuator.applied_percent : 0);
 		}
-
-		uint32_t fan_speed_pwm = DIV_ROUND_UP(fan_speed * UINT8_MAX, 100);
-
-		pwm_set_cycles(max6639_pwm_dev, 0, UINT8_MAX, fan_speed_pwm, 0);
-
 		if (notify_smcs) {
-			/* Broadcast final speed to all SMCs for telemetry */
+			/* Preserve legacy feedback and report safe-protocol actuator status. */
 			ARRAY_FOR_EACH_PTR(BH_CHIPS, chip) {
-				bharc_smbus_word_data_write(&chip->config.arc, CMFW_SMBUS_FAN_SPEED,
-							    fan_speed);
+				const struct dmc_safe_fan_candidate *safe_candidate =
+					&safe_fan_candidates[fan_candidate_index(chip)];
+				size_t index = fan_candidate_index(chip);
+				uint32_t fan_status = dmc_fan_actuator_status_word(
+					&fan_actuator, safe_candidate->token);
+				uint8_t fan_status_wire[sizeof(fan_status)];
+				int report_ret;
+
+				if (fan_actuator.applied_valid) {
+					(void)bharc_smbus_word_data_write(
+						&chip->config.arc, CMFW_SMBUS_FAN_SPEED,
+						fan_actuator.applied_percent);
+				}
+				if (fan_status_supported[index]) {
+					sys_put_le32(fan_status, fan_status_wire);
+					report_ret = bharc_smbus_block_write(
+						&chip->config.arc, CMFW_SMBUS_FAN_STATUS,
+						sizeof(fan_status_wire), fan_status_wire);
+
+					if (report_ret != 0) {
+						LOG_WRN("Failed to report fan actuator status: %d",
+							report_ret);
+					}
+				}
 			}
 		}
+
+		return ret;
+	}
+
+	return -ENODEV;
+}
+
+static void expire_safe_fan_candidates(void)
+{
+	int64_t now_ms = k_uptime_get();
+	bool changed = false;
+
+	for (size_t i = 0; i < ARRAY_SIZE(safe_fan_candidates); ++i) {
+		struct dmc_safe_fan_candidate *candidate = &safe_fan_candidates[i];
+
+		if (dmc_safe_fan_candidate_expire(candidate, now_ms)) {
+			changed = true;
+		}
+	}
+
+	if (changed) {
+		(void)update_fan_speed(true);
 	}
 }
 
@@ -140,9 +211,13 @@ static bool process_ping(struct bh_chip *chip, uint8_t msg_id, uint32_t msg_data
 
 static bool process_fan_speed_update(struct bh_chip *chip, uint8_t msg_id, uint32_t msg_data)
 {
+	size_t index = fan_candidate_index(chip);
+
+	automatic_fan_candidates[index] = FIELD_GET(GENMASK(7, 0), msg_data);
+	fan_status_supported[index] |= dmc_fan_update_supports_status(msg_data);
 	chip->data.fan_speed = FIELD_GET(GENMASK(7, 0), msg_data);
 	chip->data.fan_speed_forced = false;
-	update_fan_speed(true);
+	(void)update_fan_speed(true);
 
 	return false;
 }
@@ -151,14 +226,37 @@ static bool process_forced_fan_speed_update(struct bh_chip *chip, uint8_t msg_id
 {
 	chip->data.fan_speed = FIELD_GET(GENMASK(7, 0), msg_data);
 	chip->data.fan_speed_forced = true;
-	update_fan_speed(true);
+	(void)update_fan_speed(true);
+
+	return false;
+}
+
+static bool process_safe_fan_speed_update(struct bh_chip *chip, uint8_t msg_id, uint32_t msg_data)
+{
+	struct dmc_safe_fan_candidate *candidate = &safe_fan_candidates[fan_candidate_index(chip)];
+
+	if (dmc_safe_fan_candidate_update(candidate, msg_data, k_uptime_get()) != 0) {
+		LOG_WRN("Rejected invalid safe fan request: %#x", msg_data);
+		return false;
+	}
+	/* Correlated host requests take ownership; token-zero refresh/expiry messages do not. */
+	if (dmc_safe_fan_candidate_takes_ownership(candidate)) {
+		chip->data.fan_speed_forced = false;
+	}
+	(void)update_fan_speed(true);
+	dmc_safe_fan_candidate_mark_reported(candidate);
 
 	return false;
 }
 
 static bool process_id_ready(struct bh_chip *chip, uint8_t msg_id, uint32_t msg_data)
 {
+	size_t index = fan_candidate_index(chip);
+
+	safe_fan_candidates[index] = (struct dmc_safe_fan_candidate){0};
+	fan_status_supported[index] = dmc_fan_ready_supports_status(msg_data);
 	chip->data.arc_needs_init_msg = true;
+	(void)update_fan_speed(true);
 	return false;
 }
 
@@ -246,6 +344,7 @@ void process_cm2dm_message(struct bh_chip *chip)
 		[kCm2DmMsgIdPing] = process_ping,
 		[kCm2DmMsgIdFanSpeedUpdate] = process_fan_speed_update,
 		[kCm2DmMsgIdForcedFanSpeedUpdate] = process_forced_fan_speed_update,
+		[kCm2DmMsgIdSafeFanSpeedUpdate] = process_safe_fan_speed_update,
 		[kCm2DmMsgIdReady] = process_id_ready,
 		[kCm2DmMsgIdAutoResetTimeoutUpdate] = process_auto_reset_timeout_update,
 		[kCm2DmMsgTelemHeartbeatUpdate] = process_heartbeat_update,
@@ -422,9 +521,7 @@ static void handle_therm_trip(void)
 			chip->data.fan_speed = 100;
 			chip->data.fan_speed_forced = true;
 
-			if (DT_NODE_HAS_STATUS(DT_ALIAS(fan0), okay)) {
-				pwm_set_cycles(max6639_pwm_dev, 0, UINT8_MAX, UINT8_MAX, 0);
-			}
+			(void)update_fan_speed(true);
 
 			/* Prioritize the system rebooting over the therm trip handler */
 			if (!atomic_get(&chip->data.trigger_reset)) {
@@ -471,9 +568,7 @@ static void handle_watchdog_reset(void)
 			chip->data.fan_speed = 100;
 			chip->data.fan_speed_forced = true;
 
-			if (DT_NODE_HAS_STATUS(DT_ALIAS(fan0), okay)) {
-				pwm_set_cycles(max6639_pwm_dev, 0, UINT8_MAX, UINT8_MAX, 0);
-			}
+			(void)update_fan_speed(true);
 
 			chip->data.performing_reset = true;
 			bh_chip_reset_chip(chip, true);
@@ -618,11 +713,14 @@ int main(void)
 		}
 	}
 
+	dmc_fan_actuator_init(&fan_actuator, fan_pwm_set_cycles, (void *)max6639_pwm_dev);
+
 	ARRAY_FOR_EACH_PTR(BH_CHIPS, chip) {
+		automatic_fan_candidates[fan_candidate_index(chip)] = INITIAL_FAN_SPEED;
 		chip->data.fan_speed = INITIAL_FAN_SPEED;
 	}
 
-	update_fan_speed(false);
+	(void)update_fan_speed(false);
 
 	if (bist_rc == 0 && !boot_is_img_confirmed()) {
 		ret = boot_write_img_confirmed();
@@ -729,6 +827,7 @@ int main(void)
 
 		if (events & (TT_EVENT_CM2DM_POLL | TT_EVENT_WAKE)) {
 			handle_cm2dm_messages();
+			expire_safe_fan_candidates();
 		}
 
 		if (events & (TT_EVENT_LOGS_TO_SMC | TT_EVENT_WAKE)) {

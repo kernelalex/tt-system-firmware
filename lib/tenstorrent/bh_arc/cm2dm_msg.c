@@ -18,6 +18,7 @@
 #include <zephyr/sys/crc.h>
 #include <tenstorrent/smc_msg.h>
 #include <tenstorrent/msgqueue.h>
+#include <tenstorrent/fan_control.h>
 
 #include "cm2dm_msg.h"
 #include "asic_state.h"
@@ -41,6 +42,14 @@ typedef struct {
 
 static Cm2DmMsgState cm2dm_msg_state;
 K_SEM_DEFINE(dmfw_ping_sem, 0, 1);
+K_SEM_DEFINE(dmfw_fan_status_sem, 0, 1);
+static struct {
+	struct k_spinlock lock;
+	struct DmcFanControlStatusSnapshot status;
+	struct DmcFanControlStatusSnapshot matched_status;
+	uint8_t expected_token;
+	bool waiting;
+} dmc_fan_control;
 static uint16_t power;
 static uint16_t telemetry_reg;
 static struct {
@@ -141,18 +150,232 @@ void ChipResetRequest(void *arg)
 
 void UpdateFanSpeedRequest(uint32_t fan_speed)
 {
-	PostCm2DmMsg(kCm2DmMsgIdFanSpeedUpdate, fan_speed);
+	PostCm2DmMsg(kCm2DmMsgIdFanSpeedUpdate, fan_speed | TT_FAN_CM2DM_AUTO_FAN_STATUS_V1);
 }
 
 void UpdateForcedFanSpeedRequest(uint32_t fan_speed)
 {
+	/* A legacy forced request supersedes an older, not-yet-dequeued automatic update. */
+	atomic_clear_bit(&cm2dm_msg_state.pending_messages, kCm2DmMsgIdFanSpeedUpdate);
 	PostCm2DmMsg(kCm2DmMsgIdForcedFanSpeedUpdate, fan_speed);
 }
+
+void CancelForcedFanSpeedRequest(void)
+{
+	atomic_clear_bit(&cm2dm_msg_state.pending_messages, kCm2DmMsgIdForcedFanSpeedUpdate);
+}
+
+void UpdateSafeFanControlRequest(uint8_t token, bool manual, uint8_t effective_speed,
+				 uint32_t lease_ms)
+{
+	uint32_t data = ((uint32_t)effective_speed & TT_FAN_CM2DM_SPEED_MASK) |
+			(manual ? TT_FAN_CM2DM_MANUAL : 0U) |
+			(((uint32_t)token & TT_FAN_CM2DM_TOKEN_MASK) << TT_FAN_CM2DM_TOKEN_SHIFT) |
+			((lease_ms & TT_FAN_CM2DM_LEASE_MS_MASK) << TT_FAN_CM2DM_LEASE_MS_SHIFT);
+
+	if (token != 0U) {
+		/* A correlated v1 request supersedes any older, not-yet-dequeued legacy force. */
+		atomic_clear_bit(&cm2dm_msg_state.pending_messages,
+				 kCm2DmMsgIdForcedFanSpeedUpdate);
+	}
+
+	if (manual && token == 0U) {
+		k_spinlock_key_t key = k_spin_lock(&dmc_fan_control.lock);
+
+		/* A refresh must not replace a correlated request in the coalescing slot. */
+		if (!dmc_fan_control.waiting) {
+			PostCm2DmMsg(kCm2DmMsgIdSafeFanSpeedUpdate, data);
+		}
+		k_spin_unlock(&dmc_fan_control.lock, key);
+	} else {
+		PostCm2DmMsg(kCm2DmMsgIdSafeFanSpeedUpdate, data);
+	}
+}
+
+#ifndef CONFIG_TT_SMC_RECOVERY
+static void prepare_fan_status_wait(uint8_t token)
+{
+	k_spinlock_key_t key;
+
+	k_sem_reset(&dmfw_fan_status_sem);
+	key = k_spin_lock(&dmc_fan_control.lock);
+	dmc_fan_control.expected_token = token;
+	dmc_fan_control.waiting = true;
+	dmc_fan_control.status.timed_out = false;
+	k_spin_unlock(&dmc_fan_control.lock, key);
+}
+
+static int wait_for_fan_status(struct DmcFanControlStatusSnapshot *matched_status)
+{
+	int ret = k_sem_take(&dmfw_fan_status_sem, K_MSEC(CONFIG_TT_BH_ARC_FAN_APPLY_TIMEOUT));
+	k_spinlock_key_t key = k_spin_lock(&dmc_fan_control.lock);
+
+	if (ret != 0) {
+		dmc_fan_control.status.timed_out = true;
+	} else if (matched_status != NULL) {
+		*matched_status = dmc_fan_control.matched_status;
+	}
+	dmc_fan_control.waiting = false;
+	k_spin_unlock(&dmc_fan_control.lock, key);
+
+	return ret;
+}
+
+static void cancel_fan_status_wait(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&dmc_fan_control.lock);
+
+	dmc_fan_control.waiting = false;
+	k_spin_unlock(&dmc_fan_control.lock, key);
+}
+#endif /* CONFIG_TT_SMC_RECOVERY */
+
+int32_t Dm2CmFanControlStatusHandler(const uint8_t *data, uint8_t size)
+{
+	uint32_t status_word;
+	uint8_t token;
+	bool pwm_fault;
+	bool give_waiter = false;
+	k_spinlock_key_t key;
+
+	if (size != sizeof(status_word)) {
+		return -EINVAL;
+	}
+
+	status_word = sys_get_le32(data);
+	if ((status_word & GENMASK(31, 18)) != 0U) {
+		return -EINVAL;
+	}
+
+	token = (status_word >> TT_FAN_DMC_STATUS_TOKEN_SHIFT) & TT_FAN_DMC_STATUS_BYTE_MASK;
+	pwm_fault = (status_word & TT_FAN_DMC_STATUS_PWM_FAULT) != 0U;
+
+	key = k_spin_lock(&dmc_fan_control.lock);
+	if (pwm_fault &&
+	    (!dmc_fan_control.status.current_faults || token != dmc_fan_control.status.token)) {
+		dmc_fan_control.status.fault_count =
+			MIN((uint32_t)dmc_fan_control.status.fault_count + 1U, UINT16_MAX);
+	}
+	dmc_fan_control.status.applied_speed =
+		(status_word >> TT_FAN_DMC_STATUS_APPLIED_SHIFT) & TT_FAN_DMC_STATUS_BYTE_MASK;
+	dmc_fan_control.status.token = token;
+	dmc_fan_control.status.current_faults = pwm_fault ? BIT(0) : 0U;
+	dmc_fan_control.status.latched_faults |= dmc_fan_control.status.current_faults;
+	dmc_fan_control.status.applied_valid =
+		(status_word & TT_FAN_DMC_STATUS_APPLIED_VALID) != 0U;
+	dmc_fan_control.status.available = true;
+	if (dmc_fan_control.waiting && token != 0U && token == dmc_fan_control.expected_token) {
+		dmc_fan_control.matched_status = dmc_fan_control.status;
+		dmc_fan_control.waiting = false;
+		give_waiter = true;
+	}
+	k_spin_unlock(&dmc_fan_control.lock, key);
+
+	if (give_waiter) {
+		k_sem_give(&dmfw_fan_status_sem);
+	}
+
+	return 0;
+}
+
+void GetDmcFanControlStatus(struct DmcFanControlStatusSnapshot *snapshot)
+{
+	k_spinlock_key_t key;
+
+	if (snapshot == NULL) {
+		return;
+	}
+
+	key = k_spin_lock(&dmc_fan_control.lock);
+	*snapshot = dmc_fan_control.status;
+	k_spin_unlock(&dmc_fan_control.lock, key);
+}
+
+#ifndef CONFIG_TT_SMC_RECOVERY
+static bool fan_control_reserved_fields_are_zero(const struct fan_control_v1_rqst *request)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(request->reserved); ++i) {
+		if (request->reserved[i] != 0U) {
+			return false;
+		}
+	}
+
+	return request->flags == 0U;
+}
+
+static uint8_t fan_control_v1_handler(const union request *request, struct response *response)
+{
+	const struct fan_control_v1_rqst *fan_request = &request->fan_control_v1;
+	struct DmcFanControlStatusSnapshot dmc_status;
+	uint8_t token;
+	uint32_t expected_speed = 0;
+	int ret;
+
+	if (fan_request->version != TT_FAN_CONTROL_PROTOCOL_VERSION ||
+	    !fan_control_reserved_fields_are_zero(fan_request)) {
+		return TT_FAN_CONTROL_RESULT_INVALID;
+	}
+
+	GetDmcFanControlStatus(&dmc_status);
+	if (!dmc_status.available) {
+		return TT_FAN_CONTROL_RESULT_UNSUPPORTED;
+	}
+
+	if (fan_request->mode == TT_FAN_CONTROL_MODE_AUTO) {
+		if (fan_request->speed_percent != 0U || fan_request->lease_ms != 0U) {
+			return TT_FAN_CONTROL_RESULT_INVALID;
+		}
+	} else if (fan_request->mode == TT_FAN_CONTROL_MODE_MANUAL) {
+		if (fan_request->speed_percent > 100U ||
+		    fan_request->lease_ms < TT_FAN_CONTROL_MIN_LEASE_MS ||
+		    fan_request->lease_ms > TT_FAN_CONTROL_MAX_LEASE_MS) {
+			return TT_FAN_CONTROL_RESULT_INVALID;
+		}
+	} else {
+		return TT_FAN_CONTROL_RESULT_INVALID;
+	}
+
+	token = ReserveFanControlToken();
+	prepare_fan_status_wait(token);
+	if (fan_request->mode == TT_FAN_CONTROL_MODE_MANUAL) {
+		ret = SetSafeFanSpeedOverride(fan_request->speed_percent, fan_request->lease_ms,
+					      token);
+	} else {
+		ret = ClearSafeFanSpeedOverride(token);
+	}
+	if (ret != 0) {
+		cancel_fan_status_wait();
+		return ret == -ENOTSUP ? TT_FAN_CONTROL_RESULT_UNSUPPORTED
+				       : TT_FAN_CONTROL_RESULT_INVALID;
+	}
+	expected_speed = GetFanEffectiveSpeed();
+
+	ret = wait_for_fan_status(&dmc_status);
+	if (ret != 0) {
+		(void)ClearSafeFanSpeedOverride(ReserveFanControlToken());
+		ret = TT_FAN_CONTROL_RESULT_TIMEOUT;
+	} else if (!dmc_status.applied_valid || dmc_status.current_faults != 0U ||
+		   dmc_status.applied_speed < expected_speed) {
+		(void)ClearSafeFanSpeedOverride(ReserveFanControlToken());
+		ret = TT_FAN_CONTROL_RESULT_IO;
+	} else {
+		ret = TT_FAN_CONTROL_RESULT_OK;
+	}
+
+	response->data[1] = GetFanControlStatus();
+	response->data[2] = GetFanOverrideLeaseRemainingMs();
+	response->data[3] = GetFanControlFaults();
+	response->data[4] = GetFanControlCapabilities();
+	return ret;
+}
+
+REGISTER_MESSAGE(TT_SMC_MSG_FAN_CONTROL_V1, fan_control_v1_handler);
+#endif /* CONFIG_TT_SMC_RECOVERY */
 
 void Dm2CmReadyRequest(void)
 {
 	/* Send a message to dmfw to indicate ready to receive messages */
-	PostCm2DmMsg(kCm2DmMsgIdReady, 0);
+	PostCm2DmMsg(kCm2DmMsgIdReady, TT_FAN_CM2DM_READY_FAN_STATUS_V1);
 }
 
 void UpdateAutoResetTimeoutRequest(uint32_t timeout)

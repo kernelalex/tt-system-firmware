@@ -4,9 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <errno.h>
 #include <math.h>
 
 #include <zephyr/ztest.h>
+
+#include "fan_ctrl.h"
 
 extern uint32_t fan_curve(float max_asic_temp, float max_gddr_temp);
 
@@ -94,6 +97,67 @@ ZTEST(fan_ctrl, test_fan_curve_bounds)
 				     (double)temps[i], (double)temps[j]);
 		}
 	}
+}
+
+ZTEST(fan_ctrl, test_safe_override_rejects_invalid_requests)
+{
+	struct FanCtrlOverrideState state;
+
+	FanCtrlOverrideClear(&state);
+	zassert_equal(FanCtrlOverrideStart(NULL, 50, 1000, 0, 20), -EINVAL);
+	zassert_equal(FanCtrlOverrideStart(&state, 101, 1000, 0, 20), -EINVAL);
+	zassert_equal(FanCtrlOverrideStart(&state, 50, TT_FAN_CONTROL_MIN_LEASE_MS - 1, 0, 20),
+		      -EINVAL);
+	zassert_equal(FanCtrlOverrideStart(&state, 50, TT_FAN_CONTROL_MAX_LEASE_MS + 1, 0, 20),
+		      -EINVAL);
+	zassert_equal(FanCtrlOverrideStart(&state, 50, 1000, 0, 101), -EINVAL);
+	zassert_false(state.active);
+}
+
+ZTEST(fan_ctrl, test_safe_override_enforces_thermal_floor)
+{
+	struct FanCtrlOverrideState state;
+
+	FanCtrlOverrideClear(&state);
+	zassert_ok(FanCtrlOverrideStart(&state, 30, 1000, 100, 60));
+	zassert_true(state.active);
+	zassert_equal(state.requested_speed, 30);
+	zassert_equal(state.effective_speed, 60);
+	zassert_equal(FanCtrlOverrideLeaseRemaining(&state, 100), 1000);
+
+	zassert_true(FanCtrlOverrideUpdate(&state, 200, 80));
+	zassert_equal(state.effective_speed, 80);
+	zassert_true(FanCtrlOverrideUpdate(&state, 300, 20));
+	zassert_equal(state.effective_speed, 30);
+}
+
+ZTEST(fan_ctrl, test_safe_override_expires_to_automatic)
+{
+	struct FanCtrlOverrideState state;
+
+	FanCtrlOverrideClear(&state);
+	zassert_ok(FanCtrlOverrideStart(&state, 50, 1000, 100, 20));
+	zassert_equal(FanCtrlOverrideLeaseRemaining(&state, 1099), 1);
+	zassert_false(FanCtrlOverrideUpdate(&state, 1100, 90));
+	zassert_false(state.active);
+	zassert_equal(state.requested_speed, UINT32_MAX);
+	zassert_equal(state.effective_speed, UINT32_MAX);
+	zassert_equal(FanCtrlOverrideLeaseRemaining(&state, 1100), 0);
+}
+
+ZTEST(fan_ctrl, test_safe_override_renewal_replaces_lease)
+{
+	struct FanCtrlOverrideState state;
+
+	FanCtrlOverrideClear(&state);
+	zassert_ok(FanCtrlOverrideStart(&state, 40, 1000, 100, 20));
+	zassert_ok(FanCtrlOverrideStart(&state, 70, 2000, 500, 20));
+	zassert_equal(state.requested_speed, 70);
+	zassert_equal(state.effective_speed, 70);
+	zassert_equal(FanCtrlOverrideLeaseRemaining(&state, 1000), 1500);
+	zassert_true(FanCtrlOverrideUpdate(&state, 2499, 90));
+	zassert_equal(state.effective_speed, 90);
+	zassert_false(FanCtrlOverrideUpdate(&state, 2500, 20));
 }
 
 ZTEST_SUITE(fan_ctrl, NULL, NULL, NULL, NULL, NULL);

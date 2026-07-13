@@ -10,3 +10,4 @@ Firmware Services
    tracing/index.rst
    telemetry/index.rst
    runtime_telemetry/index.rst
+   fan_control/index.rst

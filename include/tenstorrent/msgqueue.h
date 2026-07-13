@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include <zephyr/sys/iterable_sections.h>
+#include <tenstorrent/fan_control.h>
 
 #define NUM_MSG_QUEUES         4
 #define MSG_QUEUE_SIZE         4
@@ -127,6 +128,30 @@ struct force_fan_speed_rqst {
 
 	/** @brief The raw speed of the fan to set, as a percentage from 0 to 100 */
 	uint32_t raw_speed;
+};
+
+/** @brief Host request for lease-based, thermally constrained fan control. */
+struct fan_control_v1_rqst {
+	/** @brief The command code corresponding to @ref TT_SMC_MSG_FAN_CONTROL_V1 */
+	uint8_t command_code;
+
+	/** @brief Protocol version; must be @ref TT_FAN_CONTROL_PROTOCOL_VERSION */
+	uint8_t version;
+
+	/** @brief Requested mode, of type @ref tt_fan_control_mode */
+	uint8_t mode;
+
+	/** @brief Reserved flags; host must set to zero */
+	uint8_t flags;
+
+	/** @brief Requested fan speed percentage (0-100) in manual mode, zero in auto mode */
+	uint32_t speed_percent;
+
+	/** @brief Manual-mode lease in milliseconds (1000-30000), zero in auto mode */
+	uint32_t lease_ms;
+
+	/** @brief Reserved; host must set to zero */
+	uint32_t reserved[5];
 };
 
 /** @brief Host request to adjust the AICLK speed
@@ -922,6 +947,9 @@ union request {
 
 	/** @brief A force fan speed request*/
 	struct force_fan_speed_rqst force_fan_speed;
+
+	/** @brief A lease-based fan control request */
+	struct fan_control_v1_rqst fan_control_v1;
 
 	/** @brief An AICLK set speed request*/
 	struct aiclk_set_speed_rqst aiclk_set_speed;

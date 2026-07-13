@@ -21,6 +21,8 @@
 #include <math.h>  /* for floor */
 #include <stdint.h>
 
+#include <tenstorrent/fan_control.h>
+
 #include <zephyr/logging/log.h>
 
 #ifdef CONFIG_BH_FWTABLE
@@ -173,6 +175,12 @@ static struct telemetry_table telemetry_table = {
 		[70] = {TAG_KERNEL_THROTTLER, TELEM_OFFSET(TAG_KERNEL_THROTTLER)},
 		[71] = {TAG_NOP_START_COUNT, TELEM_OFFSET(TAG_NOP_START_COUNT)},
 		[72] = {TAG_NOP_ON_DURATION, TELEM_OFFSET(TAG_NOP_ON_DURATION)},
+		[73] = {TAG_FAN_CONTROL_CAPABILITIES,
+			TELEM_OFFSET(TAG_FAN_CONTROL_CAPABILITIES)},
+		[74] = {TAG_FAN_CONTROL_STATUS, TELEM_OFFSET(TAG_FAN_CONTROL_STATUS)},
+		[75] = {TAG_FAN_CONTROL_LEASE_REMAINING,
+			TELEM_OFFSET(TAG_FAN_CONTROL_LEASE_REMAINING)},
+		[76] = {TAG_FAN_CONTROL_FAULTS, TELEM_OFFSET(TAG_FAN_CONTROL_FAULTS)},
 	},
 };
 /* clang-format on */
@@ -529,6 +537,11 @@ static void update_telemetry(void)
 
 	/* Actual fan RPM */
 	telemetry[TAG_FAN_RPM] = fan_ctrl_en ? GetFanRPM() : 0xFFFFFFFFU;
+	telemetry[TAG_FAN_CONTROL_CAPABILITIES] = fan_ctrl_en ? GetFanControlCapabilities() : 0U;
+	telemetry[TAG_FAN_CONTROL_STATUS] = fan_ctrl_en ? GetFanControlStatus() : 0U;
+	telemetry[TAG_FAN_CONTROL_LEASE_REMAINING] =
+		fan_ctrl_en ? GetFanOverrideLeaseRemainingMs() : 0U;
+	telemetry[TAG_FAN_CONTROL_FAULTS] = fan_ctrl_en ? GetFanControlFaults() : 0U;
 	UpdateEthTelemetry();
 	UpdateGddrTelemetry();
 	uint32_t gddr_packed[NUM_GDDR / 2];

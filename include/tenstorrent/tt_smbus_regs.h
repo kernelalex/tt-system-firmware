@@ -48,6 +48,8 @@ enum CMFWSMBusReg {
 
 	/* RO, 2 bytes. Read data to verify the SMC got this ping request */
 	CMFW_SMBUS_PING_V2 = 0x2A,
+	/* WO, 32 bits. Applied fan speed, request generation, validity, and PWM fault. */
+	CMFW_SMBUS_FAN_STATUS = 0x2B,
 	/* RO, 8 bits. Issue a test read from CMFW scratch register */
 	CMFW_SMBUS_TEST_READ = 0xD8,
 	/* WO, 8 bits. Write to CMFW scratch register */

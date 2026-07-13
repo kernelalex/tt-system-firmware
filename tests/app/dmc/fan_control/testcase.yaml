@@ -1,0 +1,6 @@
+tests:
+  app.dmc.fan_control:
+    platform_allow: native_sim
+    tags:
+      - dmc
+      - fan

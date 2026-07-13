@@ -131,6 +131,7 @@ static const struct smbus_cmd_registration smbus_cmds[] = {
 	SMBUS_CMD_WRITE_WORD_ENTRY(CMFW_SMBUS_PING, 1U, Dm2CmPingHandler),
 	SMBUS_CMD_WRITE_WORD_ENTRY(CMFW_SMBUS_FAN_SPEED, 1U, Dm2CmSendFanSpeedHandler),
 	SMBUS_CMD_WRITE_WORD_ENTRY(CMFW_SMBUS_FAN_RPM, 1U, Dm2CmSendFanRPMHandler),
+	SMBUS_CMD_BLOCK_WR_ENTRY(CMFW_SMBUS_FAN_STATUS, 1U, Dm2CmFanControlStatusHandler),
 #ifndef CONFIG_TT_SMC_RECOVERY
 	SMBUS_CMD_BLOCK_WR_BLOCK_RD_ENTRY(CMFW_SMBUS_TELEMETRY_READ, 0U, SMBusTelemRegHandler,
 					  SMBusTelemDataHandler),
@@ -157,7 +158,6 @@ static const struct smbus_cmd_registration smbus_cmds[] = {
 static int InitSmbusTarget(void)
 {
 	SetPostCode(POST_CODE_SRC_CMFW, POST_CODE_ARC_INIT_STEPB);
-
 
 	if (!device_is_ready(smbus_target)) {
 		printk("SMBUS target device not ready\n");

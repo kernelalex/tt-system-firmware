@@ -482,6 +482,74 @@ ZTEST(msgqueue, test_msg_type_test)
 	zexpect_equal(rsp.data[1], 43); /* test_value + 1 */
 }
 
+ZTEST(msgqueue, test_safe_fan_control_rejects_invalid_requests)
+{
+	BUILD_ASSERT(sizeof(struct fan_control_v1_rqst) == sizeof(union request));
+
+	req = (union request){0};
+	rsp = (struct response){0};
+	req.fan_control_v1.command_code = TT_SMC_MSG_FAN_CONTROL_V1;
+	req.fan_control_v1.version = TT_FAN_CONTROL_PROTOCOL_VERSION + 1U;
+	msgqueue_request_push(0, &req);
+	process_message_queues();
+	msgqueue_response_pop(0, &rsp);
+	zexpect_equal(rsp.data[0], TT_FAN_CONTROL_RESULT_INVALID);
+
+	req = (union request){0};
+	rsp = (struct response){0};
+	req.fan_control_v1.command_code = TT_SMC_MSG_FAN_CONTROL_V1;
+	req.fan_control_v1.version = TT_FAN_CONTROL_PROTOCOL_VERSION;
+	req.fan_control_v1.flags = 1U;
+	msgqueue_request_push(0, &req);
+	process_message_queues();
+	msgqueue_response_pop(0, &rsp);
+	zexpect_equal(rsp.data[0], TT_FAN_CONTROL_RESULT_INVALID);
+}
+
+ZTEST(msgqueue, test_safe_fan_control_cancels_pending_legacy_force)
+{
+	cm2dmMessage posted_msg;
+
+	clear_pending_smbus_messages();
+	UpdateForcedFanSpeedRequest(70);
+	UpdateSafeFanControlRequest(42, true, 70, TT_FAN_CONTROL_MIN_LEASE_MS);
+
+	posted_msg = read_posted_smbus_message();
+	zassert_equal(posted_msg.msg_id, kCm2DmMsgIdSafeFanSpeedUpdate);
+	zassert_equal(posted_msg.data & TT_FAN_CM2DM_SPEED_MASK, 70);
+	zassert_equal((posted_msg.data >> TT_FAN_CM2DM_TOKEN_SHIFT) & TT_FAN_CM2DM_TOKEN_MASK, 42);
+	ack_smbus_message(&posted_msg);
+}
+
+ZTEST(msgqueue, test_legacy_force_cancels_pending_automatic_update)
+{
+	cm2dmMessage posted_msg;
+
+	clear_pending_smbus_messages();
+	UpdateFanSpeedRequest(35);
+	UpdateForcedFanSpeedRequest(70);
+
+	posted_msg = read_posted_smbus_message();
+	zassert_equal(posted_msg.msg_id, kCm2DmMsgIdForcedFanSpeedUpdate);
+	zassert_equal(posted_msg.data, 70);
+	ack_smbus_message(&posted_msg);
+}
+
+ZTEST(msgqueue, test_legacy_auto_cancels_pending_forced_update)
+{
+	cm2dmMessage posted_msg;
+
+	clear_pending_smbus_messages();
+	UpdateForcedFanSpeedRequest(70);
+	CancelForcedFanSpeedRequest();
+	UpdateFanSpeedRequest(35);
+
+	posted_msg = read_posted_smbus_message();
+	zassert_equal(posted_msg.msg_id, kCm2DmMsgIdFanSpeedUpdate);
+	zassert_equal(posted_msg.data & UINT8_MAX, 35);
+	ack_smbus_message(&posted_msg);
+}
+
 ZTEST(msgqueue, test_msg_type_asic_state)
 {
 	req.data[0] = TT_SMC_MSG_ASIC_STATE3;

@@ -7,7 +7,9 @@
 #include <zephyr/ztest.h>
 #include <zephyr/drivers/i2c.h>
 #include <zephyr/fff.h>
+#include <zephyr/sys/byteorder.h>
 #include <tenstorrent/tt_smbus_regs.h>
+#include <tenstorrent/fan_control.h>
 #include <zephyr/drivers/i2c.h>
 #include <tenstorrent/smbus_target.h>
 #include "reg_mock.h"
@@ -301,6 +303,48 @@ ZTEST(smbus_target, test_block_write_block_read_with_pec)
 	zexpect_equal(4, read_data[0]);
 	/* Success - error counter should not change */
 	zassert_equal(err_count_before, get_smbus_error_count());
+}
+
+ZTEST(smbus_target, test_fan_control_status_parsing_and_fault_latching)
+{
+	struct DmcFanControlStatusSnapshot before = {0};
+	struct DmcFanControlStatusSnapshot after = {0};
+	uint8_t data[sizeof(uint32_t)];
+	uint32_t status =
+		65U | (7U << TT_FAN_DMC_STATUS_TOKEN_SHIFT) | TT_FAN_DMC_STATUS_APPLIED_VALID;
+
+	GetDmcFanControlStatus(&before);
+	sys_put_le32(status, data);
+	zassert_ok(Dm2CmFanControlStatusHandler(data, sizeof(data)));
+	GetDmcFanControlStatus(&after);
+	zexpect_true(after.available);
+	zexpect_true(after.applied_valid);
+	zexpect_equal(after.applied_speed, 65U);
+	zexpect_equal(after.token, 7U);
+	zexpect_equal(after.current_faults, 0U);
+	zexpect_equal(after.fault_count, before.fault_count);
+
+	status |= TT_FAN_DMC_STATUS_PWM_FAULT;
+	sys_put_le32(status, data);
+	zassert_ok(Dm2CmFanControlStatusHandler(data, sizeof(data)));
+	GetDmcFanControlStatus(&after);
+	zexpect_equal(after.current_faults, BIT(0));
+	zexpect_equal(after.latched_faults & BIT(0), BIT(0));
+	zexpect_equal(after.fault_count, before.fault_count + 1U);
+
+	/* Repeated status for the same failed command is not a new fault event. */
+	zassert_ok(Dm2CmFanControlStatusHandler(data, sizeof(data)));
+	GetDmcFanControlStatus(&after);
+	zexpect_equal(after.fault_count, before.fault_count + 1U);
+}
+
+ZTEST(smbus_target, test_fan_control_status_rejects_bad_payloads)
+{
+	uint8_t data[sizeof(uint32_t)];
+
+	sys_put_le32(BIT(18), data);
+	zexpect_equal(Dm2CmFanControlStatusHandler(data, sizeof(data)), -EINVAL);
+	zexpect_equal(Dm2CmFanControlStatusHandler(data, sizeof(data) - 1U), -EINVAL);
 }
 
 ZTEST_SUITE(smbus_target, NULL, NULL, NULL, tear_down_tc, NULL);

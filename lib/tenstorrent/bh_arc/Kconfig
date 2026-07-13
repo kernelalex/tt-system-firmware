@@ -110,6 +110,15 @@ config TT_BH_ARC_DMFW_PING_TIMEOUT
 	  Timeout for DMFW ping in milliseconds. If the DMFW does not respond within this time,
 	  the ping will be considered failed.
 
+config TT_BH_ARC_FAN_APPLY_TIMEOUT
+	int "Timeout for DMFW fan application status in milliseconds"
+	default 500
+	range 1 999
+	help
+	  Maximum time a safe host fan-control request waits for DMFW to report the
+	  result of programming the board fan PWM. This must remain shorter than the
+	  minimum host fan-control lease.
+
 module = BH_ARC
 module-str = bh_arc
 source "subsys/logging/Kconfig.template.log_config"

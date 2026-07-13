@@ -22,6 +22,12 @@ Major enhancements with this release include:
 ### Telemetry
 - Carve out a region of memory for Metal runtime telemetry and publish its address and size via `SCRATCH_RAM[22:23]`.
 - Add `TAG_KERNEL_THROTTLER` telemetry reporting the active kernel-throttler-at-AICLK-floor configuration (enable bit and stop-NOPs frequency).
+- Add P150A fan-control capability, state, lease, and PWM-fault telemetry.
+
+### Fan Control
+- Add a versioned P150A host fan-control command with independent CMFW and DMC lease expiry.
+- Preserve the automatic thermal curve as a minimum during manual control and report the actual PWM programming result to the host.
+- Fall back to 100 percent duty when a reduced-speed PWM write fails.
 
 ### GDDR
 - Change NOC endpoint used to load GDDR0 MRISC from 0 to 2 (NOC node 0-11)
